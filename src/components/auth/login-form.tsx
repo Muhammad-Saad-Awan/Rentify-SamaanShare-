@@ -65,6 +65,19 @@ function LoginForm({ callbackUrl, showForgotPassword }: LoginFormProps) {
     setWrongCredentials(false);
 
     /**
+     * Drops a stale `?error=` banner from an earlier attempt. The page renders that banner from
+     * the URL, so after a failed Google sign-in it stayed on screen through a password sign-in -
+     * which then looked as if the password had produced the Google error. A new attempt answers
+     * for itself: its own failure, if any, appears in `formError` below.
+     */
+    const url = new URL(window.location.href);
+
+    if (url.searchParams.has("error")) {
+      url.searchParams.delete("error");
+      router.replace(`${url.pathname}${url.search}`, { scroll: false });
+    }
+
+    /**
      * `redirect: false` keeps us on the page so a bad password can be shown
      * inline instead of bouncing through `/login?error=`. The trade-off is that
      * we own the post-success navigation.
