@@ -23,13 +23,19 @@ const ERROR_MESSAGES: Record<string, string> = {
   CredentialsSignin: "Incorrect email or password.",
 
   /**
-   * Raised when the email on a Google account already belongs to a local
-   * account that has no linked Google identity. This is a security feature, not
-   * a bug: auto-linking would let anyone who can create a Google account at
-   * that address take over the existing one.
+   * Since same-email linking was enabled (see `prepareGoogleLink` in src/auth.ts),
+   * Auth.js raises this only when a signed-in member tries to connect a Google
+   * identity that is already linked to someone else.
    */
   OAuthAccountNotLinked:
-    "An account with this email already exists. Sign in with your password instead.",
+    "That Google account is already connected to a different SamaanShare account.",
+
+  /**
+   * Returned by `prepareGoogleLink` in src/auth.ts: Google did not vouch for the address, so
+   * it cannot be attached to the existing account that shares it.
+   */
+  GoogleEmailUnverified:
+    "An account with this email already exists, and Google hasn't verified this address. Sign in with your password instead.",
 
   // Returned by the `signIn` callback in src/auth.ts.
   AccountSuspended:

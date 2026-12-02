@@ -12,6 +12,7 @@ import { prisma } from "@/lib/prisma";
 import { checkRateLimit, clientIpFrom } from "@/lib/rate-limit";
 import { loginSchema, normalizeEmail } from "@/lib/validations/auth";
 
+import type { Profile } from "next-auth";
 import type { Provider } from "next-auth/providers";
 
 /**
@@ -146,15 +147,25 @@ const providers: Provider[] = [
  * not fail at boot - it fails opaquely when someone clicks the button - so the
  * provider and its button appear together or not at all.
  *
- * `allowDangerousEmailAccountLinking` is deliberately left off. With it on,
- * anyone able to create a Google account at a victim's email address could take
- * over an existing password account. The cost of leaving it off is that a user
- * who registered with a password and later clicks "Continue with Google" gets
- * an `OAuthAccountNotLinked` error, which the login page explains.
+ * `allowDangerousEmailAccountLinking` is ON, and made safe by the `signIn`
+ * callback below rather than trusted blindly. With it off, a member who
+ * registered with a password and later clicked "Continue with Google" was
+ * refused with "An account with this email already exists" - the most common
+ * sign-in complaint. The callback enforces the two conditions that make linking
+ * by email sound:
+ *
+ *   1. Google must report `email_verified`. Then whoever is signing in controls
+ *      the inbox, which already lets them take the account by password reset -
+ *      linking grants nothing the reset link does not.
+ *   2. If the existing account's address was never verified, it may have been
+ *      registered by someone else in advance ("pre-hijacking"). Linking then
+ *      removes that password and revokes its sessions, exactly as a password
+ *      reset would, so the earlier registrant keeps no way in.
  */
 if (isGoogleEnabled()) {
   providers.push(
     Google({
+      allowDangerousEmailAccountLinking: true,
       /**
        * Supplying `profile` REPLACES Auth.js's claim mapping rather than
        * extending it, so the default has to be reproduced here or its fields are
@@ -250,7 +261,7 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
      * So "no row" is a legitimate new user. Only an existing, unavailable row
      * is refused.
      */
-    async signIn({ user }) {
+    async signIn({ user, account, profile }) {
       if (!user.email) {
         // No email means we cannot identify the account, and every downstream
         // flow (verification, reset, notifications) assumes one.
@@ -259,7 +270,12 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
 
       const existing = await prisma.user.findUnique({
         where: { email: normalizeEmail(user.email) },
-        select: { status: true, deletedAt: true },
+        select: {
+          id: true,
+          status: true,
+          deletedAt: true,
+          emailVerified: true,
+        },
       });
 
       if (!existing) {
@@ -274,6 +290,10 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
 
       if (existing.status !== UserStatus.ACTIVE) {
         return `${LOGIN_ROUTE}?error=AccountSuspended`;
+      }
+
+      if (account?.provider === "google") {
+        return prepareGoogleLink(existing, account.providerAccountId, profile);
       }
 
       return true;
@@ -325,3 +345,69 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
    */
   debug: process.env.NODE_ENV === "development",
 });
+
+/**
+ * Decides whether a Google sign-in may attach to the existing account that shares its email,
+ * and makes the attachment safe when it may. Called from the `signIn` callback for an active
+ * account; returns what that callback returns.
+ *
+ * Only the signed-out "new Google identity, existing email" case needs anything. Auth.js
+ * consults `allowDangerousEmailAccountLinking` only there: an already-linked identity signs
+ * straight in, and a signed-in member connecting Google from Settings is linked to their own
+ * session regardless of email.
+ */
+async function prepareGoogleLink(
+  existing: { id: string; emailVerified: Date | null },
+  providerAccountId: string,
+  profile: Profile | undefined
+): Promise<true | string> {
+  const linked = await prisma.account.findUnique({
+    where: {
+      provider_providerAccountId: { provider: "google", providerAccountId },
+    },
+    select: { id: true },
+  });
+
+  if (linked) {
+    return true;
+  }
+
+  /**
+   * Condition 1. Without a verified address, Google is only asserting an email someone typed,
+   * which proves nothing about the inbox - the original reason linking was refused.
+   */
+  if (profile?.email_verified !== true) {
+    return `${LOGIN_ROUTE}?error=GoogleEmailUnverified`;
+  }
+
+  /**
+   * A member already signed in is linking from Settings: Auth.js attaches Google to THEIR
+   * session, not to the account found by email, so nothing here may touch that account.
+   */
+  if (await auth()) {
+    return true;
+  }
+
+  if (existing.emailVerified) {
+    return true;
+  }
+
+  /**
+   * Condition 2: the existing account never proved control of this address, and the person
+   * signing in now just has. Treated as a password reset by the inbox's owner - the password
+   * is removed (they can set one from Settings), every session issued so far is revoked, and
+   * the address is marked verified because Google has just verified it.
+   *
+   * The guard on `emailVerified: null` keeps this from firing twice if two sign-ins race.
+   */
+  await prisma.user.updateMany({
+    where: { id: existing.id, emailVerified: null },
+    data: {
+      password: null,
+      emailVerified: new Date(),
+      tokenVersion: { increment: 1 },
+    },
+  });
+
+  return true;
+}
